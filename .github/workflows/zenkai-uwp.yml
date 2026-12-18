@@ -118,6 +118,7 @@ jobs:
           $xml = $xml.Replace('Name="RPCS3Xbox"', 'Name="RPCS3Xbox.Zenkai"').Replace('Publisher="CN=RPCS3XboxProbe"', 'Publisher="CN=RPCS3ZenkaiTest"').Replace('Version="0.1.35.16"', 'Version="0.1.35.17"').Replace('RPCS3 Xbox (Beta)', 'RPCS3 Zenkai Test').Replace('RPCS3 Xbox import check', 'RPCS3 Zenkai import check')
           [System.IO.File]::WriteAllText((Join-Path $PWD $manifest), $xml)
       - name: Pack and sign Xbox APPX
+        timeout-minutes: 3
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -131,15 +132,32 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'MakeAppx failed' }
           & $signtool sign /fd SHA256 /sha1 $cert.Thumbprint output/RPCS3-Zenkai-Test-x64.appx
           if ($LASTEXITCODE -ne 0) { throw 'APPX signing failed' }
-          Import-Certificate -FilePath output/RPCS3ZenkaiTest.cer -CertStoreLocation Cert:\CurrentUser\Root | Out-Null
-          & $signtool verify /pa /v output/RPCS3-Zenkai-Test-x64.appx
-          if ($LASTEXITCODE -ne 0) { throw 'APPX signature verification failed' }
           @'
           Experimental Xbox Dev Mode test package. Install the APPX and add the XAML framework if needed.
           Keep your existing emulator installed. This package uses a separate identity and data directory.
           Decline sending logs to the upstream developer when prompted.
           This build has not been console-tested. Set app type to Game after installation.
+          If downloaded from the unverified artifact, wait for the signature check before installing.
           '@ | Set-Content output/INSTALL.txt
+      - name: Preserve signed APPX before verification
+        uses: actions/upload-artifact@v4
+        with:
+          name: zenkai-xbox-signed-pending-verification
+          path: output/
+          if-no-files-found: error
+      - name: Verify signature noninteractively
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'x64\signtool.exe') } | Sort-Object Name -Descending | Select-Object -First 1
+          if (!$sdk) { throw 'Windows SDK SignTool not found' }
+          Write-Host 'Trusting the generated test certificate in this ephemeral CI runner'
+          & certutil.exe -f -addstore Root output/RPCS3ZenkaiTest.cer
+          if ($LASTEXITCODE -ne 0) { throw 'Test certificate trust setup failed' }
+          Write-Host 'Verifying signed APPX'
+          & (Join-Path $sdk.FullName 'x64\signtool.exe') verify /pa /v output/RPCS3-Zenkai-Test-x64.appx
+          if ($LASTEXITCODE -ne 0) { throw 'APPX signature verification failed' }
       - uses: actions/upload-artifact@v4
         with:
           name: zenkai-xbox-install-package
