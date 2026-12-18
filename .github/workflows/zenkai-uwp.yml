@@ -1,12 +1,19 @@
-name: Zenkai UWP core
+name: Zenkai Xbox APPX
 on:
   push:
     branches: [zenkai-usio-v055]
   workflow_dispatch:
+    inputs:
+      rebuild_core:
+        description: Recompile the emulator instead of reusing run 50388695864
+        type: boolean
+        default: false
 permissions:
   contents: read
+  actions: read
 jobs:
   build:
+    if: ${{ (github.event_name == 'push' && !contains(github.event.head_commit.message, '[package-only]')) || (github.event_name == 'workflow_dispatch' && inputs.rebuild_core) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     steps:
@@ -46,4 +53,95 @@ jobs:
         with:
           name: zenkai-uwp-core
           path: build-uwp/**/*.exe
+          if-no-files-found: error
+
+  package:
+    needs: build
+    if: ${{ always() && !cancelled() && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Download freshly compiled core
+        if: needs.build.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: zenkai-uwp-core
+          path: core
+      - name: Reuse successful Zenkai core from run 50388695864
+        if: needs.build.result == 'skipped'
+        uses: actions/download-artifact@v4
+        with:
+          name: zenkai-uwp-core
+          path: core
+          run-id: '50388695864'
+          github-token: ${{ github.token }}
+      - name: Fetch matching upstream Xbox graphics and framework dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/emelin2004/rpcs3-xbox/releases/tags/v0.1.35.16' -Headers @{ 'User-Agent' = 'Zenkai-UWP-build' }
+          $base = @($release.assets | Where-Object { $_.name -match '(?i)\.appx$' -and $_.name -notmatch '(?i)Microsoft\.' })
+          if ($base.Count -ne 1) { throw "Expected one matching upstream RPCS3 APPX, found $($base.Count)" }
+          Invoke-WebRequest -Uri $base[0].browser_download_url -OutFile upstream.appx
+          New-Item -ItemType Directory -Path upstream, output -Force | Out-Null
+          python -m zipfile -e upstream.appx upstream
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot extract upstream APPX' }
+          [xml]$upstreamManifest = Get-Content upstream/AppxManifest.xml -Raw
+          if ($upstreamManifest.Package.Identity.Version -ne '0.1.35.16' -or $upstreamManifest.Package.Identity.ProcessorArchitecture -ne 'x64') { throw 'Unexpected upstream APPX version or architecture' }
+          foreach ($file in @('vulkan_dzn.dll','dxil.dll','dxcompiler.dll')) {
+            if (!(Test-Path "upstream/$file")) { throw "Missing required graphics dependency $file" }
+          }
+          $framework = @($release.assets | Where-Object { $_.name -match '(?i)^Microsoft\.UI\.Xaml\.2\.8.*\.appx$' })
+          if ($framework.Count -eq 1) {
+            Invoke-WebRequest -Uri $framework[0].browser_download_url -OutFile output/Microsoft.UI.Xaml.2.8.appx
+          } else {
+            Invoke-WebRequest -Uri 'https://api.nuget.org/v3-flatcontainer/microsoft.ui.xaml/2.8.7/microsoft.ui.xaml.2.8.7.nupkg' -OutFile xaml.zip
+            Expand-Archive xaml.zip -DestinationPath xaml
+            Copy-Item xaml/tools/AppX/x64/Release/Microsoft.UI.Xaml.2.8.appx output/
+          }
+      - name: Assemble experimental UWP application layout
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = @(Get-ChildItem core -Recurse -File -Filter rpcs3_uwp.exe)
+          if ($exe.Count -ne 1) { throw "Expected one compiled emulator executable, found $($exe.Count)" }
+          if (!(Test-Path (Join-Path $exe[0].DirectoryName 'rpcs3_uwp_importcheck.exe'))) { throw 'Missing matching import-check executable' }
+          $extras = @(Get-ChildItem upstream -File | Where-Object { $_.Extension -eq '.dll' -or $_.Name -match '(?i)license|notice' })
+          $env:UWP_EXTRA_FILES = ($extras.FullName -join ';')
+          python uwp/package/make_layout.py $exe[0].FullName . layout
+          if ($LASTEXITCODE -ne 0) { throw 'Package layout generation failed' }
+          $manifest = 'layout/AppxManifest.xml'
+          $xml = Get-Content $manifest -Raw
+          $xml = $xml.Replace('Name="RPCS3Xbox"', 'Name="RPCS3Xbox.Zenkai"').Replace('Publisher="CN=RPCS3XboxProbe"', 'Publisher="CN=RPCS3ZenkaiTest"').Replace('Version="0.1.35.16"', 'Version="0.1.35.17"').Replace('RPCS3 Xbox (Beta)', 'RPCS3 Zenkai Test').Replace('RPCS3 Xbox import check', 'RPCS3 Zenkai import check')
+          [System.IO.File]::WriteAllText((Join-Path $PWD $manifest), $xml)
+      - name: Pack and sign Xbox APPX
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sdk = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'x64\makeappx.exe') } | Sort-Object Name -Descending | Select-Object -First 1
+          if (!$sdk) { throw 'Windows SDK MakeAppx not found' }
+          $makeappx = Join-Path $sdk.FullName 'x64\makeappx.exe'
+          $signtool = Join-Path $sdk.FullName 'x64\signtool.exe'
+          $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=RPCS3ZenkaiTest' -CertStoreLocation Cert:\CurrentUser\My -KeyAlgorithm RSA -KeyLength 2048 -HashAlgorithm SHA256
+          Export-Certificate -Cert $cert -FilePath output/RPCS3ZenkaiTest.cer | Out-Null
+          & $makeappx pack /d layout /p output/RPCS3-Zenkai-Test-x64.appx /o
+          if ($LASTEXITCODE -ne 0) { throw 'MakeAppx failed' }
+          & $signtool sign /fd SHA256 /sha1 $cert.Thumbprint output/RPCS3-Zenkai-Test-x64.appx
+          if ($LASTEXITCODE -ne 0) { throw 'APPX signing failed' }
+          Import-Certificate -FilePath output/RPCS3ZenkaiTest.cer -CertStoreLocation Cert:\CurrentUser\Root | Out-Null
+          & $signtool verify /pa /v output/RPCS3-Zenkai-Test-x64.appx
+          if ($LASTEXITCODE -ne 0) { throw 'APPX signature verification failed' }
+          @'
+          Experimental Xbox Dev Mode test package. Install the APPX and add the XAML framework if needed.
+          Keep your existing emulator installed. This package uses a separate identity and data directory.
+          Decline sending logs to the upstream developer when prompted.
+          This build has not been console-tested. Set app type to Game after installation.
+          '@ | Set-Content output/INSTALL.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zenkai-xbox-install-package
+          path: output/
           if-no-files-found: error
