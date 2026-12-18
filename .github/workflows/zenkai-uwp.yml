@@ -1,0 +1,49 @@
+name: Zenkai UWP core
+on:
+  push:
+    branches: [zenkai-usio-v055]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm nasm pkg-config python3-venv
+          python3 -m venv "$HOME/uwp-venv"
+          "$HOME/uwp-venv/bin/pip" install ziglang cmake ninja meson
+          echo "$HOME/uwp-venv/bin" >> "$GITHUB_PATH"
+          if ! command -v llvm-windres >/dev/null; then
+            sudo ln -s "$(command -v llvm-windres-18)" /usr/local/bin/llvm-windres
+          fi
+      - name: FFmpeg
+        run: |
+          git clone --depth 1 --branch n8.1 https://github.com/FFmpeg/FFmpeg.git ffmpeg-src
+          sh uwp/toolchain/build-ffmpeg.sh ffmpeg-src ffmpeg-build ffmpeg-install
+      - name: LLVM
+        run: sh uwp/toolchain/build-llvm.sh llvm-build llvm-install
+      - name: Configure Xbox core
+        run: |
+          git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers.git
+          cmake -S . -B build-uwp -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=uwp/toolchain/toolchain-uwp.cmake -DCMAKE_BUILD_TYPE=Release \
+            -DRPCS3_UWP=ON -DRPCS3_UWP_FFMPEG_LIB_DIR="$PWD/ffmpeg-install/lib" \
+            -DUSE_VULKAN=ON -DRPCS3_UWP_VULKAN_INCLUDE_DIR="$PWD/Vulkan-Headers/include" \
+            -DWITH_LLVM=ON -DBUILD_LLVM=OFF -DSTATIC_LINK_LLVM=ON -DLLVM_DIR="$PWD/llvm-install/lib/cmake/llvm" \
+            -DUSE_NATIVE_INSTRUCTIONS=OFF -DUSE_PRECOMPILED_HEADERS=OFF \
+            -DUSE_SDL=OFF -DUSE_FAUDIO=OFF -DUSE_SYSTEM_ZLIB=OFF -DUSE_SYSTEM_CURL=OFF -DUSE_SYSTEM_SDL=OFF \
+            -DUSE_DISCORD_RPC=OFF -DUSE_GAMEMODE=OFF -DUSE_LIBEVDEV=OFF
+      - name: Compile and check imports
+        run: ninja -C build-uwp -j2 rpcs3_uwp rpcs3_uwp_importcheck
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zenkai-uwp-core
+          path: build-uwp/**/*.exe
+          if-no-files-found: error
